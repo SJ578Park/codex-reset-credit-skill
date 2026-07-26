@@ -1,0 +1,4 @@
+interface:
+  display_name: "Codex Reset Credit"
+  short_description: "Inspect and safely schedule Codex reset credits"
+  default_prompt: "Use $codex-reset-credit to inspect my Codex reset credits and safely schedule the next one before it expires."
