@@ -6,12 +6,14 @@ import {
   chmod,
   copyFile,
   mkdir,
+  open,
   readFile,
   rename,
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -111,7 +113,7 @@ export function selectAvailableCredit(summary, expiresAt) {
   return available[0];
 }
 
-export function computeLaunchdTime(expiresAt, leadSeconds = DEFAULT_LEAD_SECONDS) {
+export function computeScheduleTime(expiresAt, leadSeconds = DEFAULT_LEAD_SECONDS) {
   if (!Number.isSafeInteger(expiresAt) || expiresAt <= 0) {
     fail("expiresAt must be a positive Unix timestamp.");
   }
@@ -125,6 +127,17 @@ export function computeLaunchdTime(expiresAt, leadSeconds = DEFAULT_LEAD_SECONDS
     fail("The computed schedule is not before expiration.");
   }
   return scheduledAt;
+}
+
+// Retain the existing export for callers using the launchd planner.
+export const computeLaunchdTime = computeScheduleTime;
+
+function requireFutureSchedule(scheduledAt) {
+  if (scheduledAt <= Math.floor(Date.now() / 1000) + 10) {
+    fail(
+      "The safe scheduled time has already passed or is too close. Inspect again and redeem manually if appropriate.",
+    );
+  }
 }
 
 function xmlEscape(value) {
@@ -220,26 +233,25 @@ class AppServerClient {
     this.codexBin = codexBin;
     this.nextId = 1;
     this.pending = new Map();
-    this.stderr = "";
   }
 
   async start() {
     this.process = spawn(this.codexBin, ["app-server", "--stdio"], {
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "ignore"],
       env: process.env,
+      windowsHide: true,
     });
-    this.process.stderr.setEncoding("utf8");
-    this.process.stderr.on("data", (chunk) => {
-      this.stderr = `${this.stderr}${chunk}`.slice(-8_000);
+    this.process.stdin.on("error", () => {
+      this.rejectAll(new Error("Could not write to the local Codex app-server."));
     });
-    this.process.on("error", (error) => {
-      this.rejectAll(error);
+    this.process.on("error", () => {
+      this.rejectAll(new Error("Could not start the local Codex app-server."));
     });
     this.process.on("exit", (code, signal) => {
       if (this.pending.size > 0) {
         this.rejectAll(
           new Error(
-            `codex app-server exited before responding (code=${code}, signal=${signal}). ${this.stderr}`.trim(),
+            `codex app-server exited before responding (code=${code}, signal=${signal}).`,
           ),
         );
       }
@@ -278,8 +290,7 @@ class AppServerClient {
     this.pending.delete(message.id);
     clearTimeout(pending.timeout);
     if (message.error) {
-      const detail = message.error.message || JSON.stringify(message.error);
-      pending.reject(new Error(`Codex app-server error: ${detail}`));
+      pending.reject(new Error(`Codex app-server rejected ${pending.method}. Ensure Codex is installed and authenticated.`));
     } else {
       pending.resolve(message.result);
     }
@@ -306,7 +317,7 @@ class AppServerClient {
           ),
         );
       }, RPC_TIMEOUT_MS);
-      this.pending.set(id, { resolve, reject, timeout });
+      this.pending.set(id, { resolve, reject, timeout, method });
       this.process.stdin.write(`${JSON.stringify({ method, id, params })}\n`);
     });
   }
@@ -323,13 +334,54 @@ class AppServerClient {
   }
 }
 
+function windowsNpmCodex(shim) {
+  const npmDir = path.join(path.dirname(shim), "node_modules", "@openai", "codex");
+  const target = {
+    x64: "x86_64-pc-windows-msvc",
+    arm64: "aarch64-pc-windows-msvc",
+  }[process.arch];
+  if (!target) return undefined;
+
+  const require = createRequire(path.join(npmDir, "package.json"));
+  const vendorRoots = [path.join(npmDir, "vendor")];
+  try {
+    const packageFile = require.resolve(`@openai/codex-win32-${process.arch}/package.json`);
+    vendorRoots.unshift(path.join(path.dirname(packageFile), "vendor"));
+  } catch (error) {
+    if (error.code !== "MODULE_NOT_FOUND") throw error;
+  }
+  for (const vendor of vendorRoots) {
+    for (const subdir of ["codex", "bin"]) {
+      const binary = path.join(vendor, target, subdir, "codex.exe");
+      if (existsSync(binary)) return binary;
+    }
+  }
+}
+
 function resolveCodexBin() {
   const configured = process.env.CODEX_BIN;
   if (configured) {
     if (!path.isAbsolute(configured) || !existsSync(configured)) {
       fail("CODEX_BIN must point to an existing absolute path.");
     }
+    if (process.platform === "win32" && !/\.exe$/i.test(configured)) {
+      fail("On Windows, CODEX_BIN must point to codex.exe.");
+    }
     return configured;
+  }
+
+  if (process.platform === "win32") {
+    const directories = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+    const candidates = (name) =>
+      directories.map((directory) => path.resolve(directory.replace(/^"(.*)"$/, "$1"), name));
+    const isFile = (entry) => statSync(entry, { throwIfNoEntry: false })?.isFile();
+    const native = candidates("codex.exe").find(isFile);
+    if (native) return native;
+    for (const shim of candidates("codex.cmd").filter(isFile)) {
+      const binary = windowsNpmCodex(shim);
+      if (binary) return binary;
+    }
+    fail("Could not find the Codex CLI. Install Codex or set CODEX_BIN.");
   }
 
   const which = spawnSync("/usr/bin/which", ["codex"], {
@@ -345,8 +397,8 @@ function resolveCodexBin() {
 
 async function withAppServer(callback) {
   const client = new AppServerClient(resolveCodexBin());
-  await client.start();
   try {
+    await client.start();
     return await callback(client);
   } finally {
     await client.close();
@@ -444,12 +496,10 @@ async function redeemCommand(options) {
     options["idempotency-key"] === undefined
       ? randomUUID()
       : String(options["idempotency-key"]);
-  const nowSeconds = Math.floor(Date.now() / 1000);
-
   const result = await withAppServer(async (client) => {
     const before = await client.request("account/rateLimits/read", null);
     const credit = selectAvailableCredit(before.rateLimitResetCredits, expiresAt);
-    if (credit.expiresAt !== null && credit.expiresAt <= nowSeconds) {
+    if (credit.expiresAt <= Math.floor(Date.now() / 1000)) {
       fail("The selected reset credit has already expired.");
     }
 
@@ -526,13 +576,8 @@ async function scheduleMacosCommand(options) {
     options["lead-seconds"] === undefined
       ? DEFAULT_LEAD_SECONDS
       : positiveInteger(options["lead-seconds"], "--lead-seconds");
-  const scheduledAt = computeLaunchdTime(expiresAt, leadSeconds);
-  const nowSeconds = Math.floor(Date.now() / 1000);
-  if (scheduledAt <= nowSeconds + 10) {
-    fail(
-      "The safe scheduled time has already passed or is too close. Inspect again and redeem manually if appropriate.",
-    );
-  }
+  const scheduledAt = computeScheduleTime(expiresAt, leadSeconds);
+  requireFutureSchedule(scheduledAt);
 
   const snapshot = await readRateLimits();
   selectAvailableCredit(snapshot.rateLimitResetCredits, expiresAt);
@@ -663,11 +708,128 @@ Usage:
   codex-reset-credit.mjs redeem --expires-at UNIX --confirm-redeem [--idempotency-key UUID] [--json]
   codex-reset-credit.mjs schedule-macos --expires-at UNIX [--lead-seconds 60] --confirm-schedule [--replace] [--json]
   codex-reset-credit.mjs cancel-macos --expires-at UNIX --confirm-cancel [--json]
+  codex-reset-credit.mjs schedule-windows --expires-at UNIX [--lead-seconds 60] --confirm-schedule [--replace] [--json]
+  codex-reset-credit.mjs cancel-windows --expires-at UNIX --confirm-cancel [--json]
+  codex-reset-credit.mjs schedule-linux --expires-at UNIX [--lead-seconds 60] --confirm-schedule [--replace] [--json]
+  codex-reset-credit.mjs cancel-linux --expires-at UNIX --confirm-cancel [--json]
 
 Safety:
-  Redemption and scheduling require explicit confirmation flags.
-  Automatic scheduling is supported only on macOS.
+  Redemption, scheduling, and cancellation require explicit confirmation flags.
+  Automatic scheduling is supported on macOS, Windows, and Linux.
 `);
+}
+
+async function runScheduledCommand(options) {
+  const configPath = options["job-file"];
+  if (typeof configPath !== "string" || !path.isAbsolute(configPath)) {
+    fail("A scheduled redemption requires an absolute job file path.");
+  }
+  const config = await readFile(configPath, "utf8").catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!config) return;
+
+  const job = JSON.parse(config);
+  // Claim the one shot before launching redemption, even if a scheduler
+  // tries to run the same job twice.
+  const attempt = await open(`${configPath}.attempted`, "wx", 0o600).catch((error) => {
+    if (error.code !== "EEXIST" && error.code !== "ENOENT") throw error;
+  });
+  if (!attempt) return;
+  await attempt.close();
+
+  const stdout = await open(job.stdoutPath, "a", 0o600);
+  try {
+    const stderr = await open(job.stderrPath, "a", 0o600);
+    try {
+      const env = {
+        ...process.env,
+        CODEX_BIN: job.codexBin,
+        CODEX_HOME: job.codexHome,
+        PATH: [path.dirname(job.nodeBin), path.dirname(job.codexBin), process.env.PATH]
+          .filter(Boolean).join(path.delimiter),
+      };
+      const result = spawnSync(
+        process.execPath,
+        [job.helperPath, "redeem", "--expires-at", String(job.expiresAt),
+          "--idempotency-key", job.idempotencyKey, "--confirm-redeem", "--json"],
+        {
+          cwd: job.homeDir,
+          env,
+          windowsHide: true,
+          stdio: ["ignore", stdout.fd, stderr.fd],
+        },
+      );
+      if (result.error) await stderr.write("Could not start the scheduled redemption.\n");
+      process.exitCode = result.status ?? 1;
+    } finally {
+      await stderr.close();
+    }
+  } finally {
+    await stdout.close();
+  }
+}
+
+function printNativeSchedule(result, options) {
+  if (options.json) {
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  console.log(`Outcome: ${result.outcome}`);
+  console.log(`Credit expires: ${result.expiresAtLocal}`);
+  if (result.scheduledAtLocal) {
+    console.log(`Scheduled: ${result.scheduledAtLocal}`);
+    console.log(`Scheduler: ${result.scheduler}`);
+    console.log(`Job: ${result.jobName}`);
+    console.log(`Logs: ${result.stdoutPath}, ${result.stderrPath}`);
+  }
+}
+
+async function nativeScheduleCommand(command, options) {
+  const [action, platform] = command.split("-");
+  const requiredPlatform = platform === "windows" ? "win32" : "linux";
+  if (process.platform !== requiredPlatform) fail(`${command} requires ${platform}.`);
+  if (options[`confirm-${action}`] !== true) {
+    fail(`Refusing to ${action} without --confirm-${action}. Obtain explicit user confirmation first.`);
+  }
+  const expiresAt = positiveInteger(options["expires-at"], "--expires-at");
+  const target = { expiresAtUnix: expiresAt, expiresAtLocal: localTimestamp(expiresAt) };
+  const { installSchedule, cancelSchedule } = await import("./schedulers.mjs");
+  if (action === "cancel") {
+    const outcome = await cancelSchedule(expiresAt);
+    printNativeSchedule({ outcome, ...target }, options);
+    return;
+  }
+
+  const leadSeconds = options["lead-seconds"] === undefined
+    ? DEFAULT_LEAD_SECONDS
+    : positiveInteger(options["lead-seconds"], "--lead-seconds");
+  const scheduledAt = computeScheduleTime(expiresAt, leadSeconds);
+  requireFutureSchedule(scheduledAt);
+
+  const snapshot = await readRateLimits();
+  selectAvailableCredit(snapshot.rateLimitResetCredits, expiresAt);
+  requireFutureSchedule(scheduledAt);
+
+  const { outcome, job } = await installSchedule({
+    expiresAt,
+    scheduledAt,
+    leadSeconds,
+    codexBin: resolveCodexBin(),
+    helperPath: fileURLToPath(import.meta.url),
+    replace: options.replace === true,
+  });
+  printNativeSchedule({
+    outcome,
+    ...target,
+    scheduledAtUnix: job.scheduledAt,
+    scheduledAtLocal: localTimestamp(job.scheduledAt),
+    leadSeconds: job.leadSeconds,
+    scheduler: job.backend,
+    jobName: job.backend === "systemd" ? `${job.label}.timer` : job.name,
+    stdoutPath: job.stdoutPath,
+    stderrPath: job.stderrPath,
+  }, options);
 }
 
 async function main() {
@@ -685,6 +847,15 @@ async function main() {
       break;
     case "cancel-macos":
       await cancelMacosCommand(options);
+      break;
+    case "schedule-windows":
+    case "cancel-windows":
+    case "schedule-linux":
+    case "cancel-linux":
+      await nativeScheduleCommand(command, options);
+      break;
+    case "run-scheduled":
+      await runScheduledCommand(options);
       break;
     case "help":
     case "--help":
